@@ -15,6 +15,11 @@ In Retool, after pasting this file, end the block with one of:
     return scrape_products(readSheet.data)            # every row, one after another
     return scrape_product(value)                      # inside a Loop block, one row per run
 
+To hand the result to the classifying agent, `classifier_message(result)` builds its input message
+(system prompt: retool/classifier_system_prompt.md):
+
+    return classifier_message(scrape_product(value))
+
 A row is a dict with the EAN under "ean" and the description under "product desc" (also
 accepted: "product_desc", "desc_sku", "description"; capitals and spaces do not matter).
 
@@ -315,6 +320,38 @@ def scrape_products(rows, stores=None, delay=DELAY):
             time.sleep(delay)
         results.append(scrape_product(row, stores))
     return results
+
+
+# ---------- input for the classifying agent ----------
+
+# What the classifier reads. Links, extra pictures and the per-store log are left out: they cost
+# tokens and say nothing about what the product is.
+CLASSIFIER_FIELDS = ("ean", "input_desc", "found", "store", "name", "brand", "pack_size", "category_path",
+                     "short_description", "description", "attributes")
+
+
+def classifier_input(result):
+    """The part of a scrape result (or of each one in a list) that the classifier needs."""
+    if isinstance(result, list):
+        return [classifier_input(r) for r in result]
+    return {key: result.get(key) for key in CLASSIFIER_FIELDS}
+
+
+def classifier_message(result):
+    """
+    The user message for the classifying agent, for one result or a list of them. The system
+    prompt is in retool/classifier_system_prompt.md; the same text as a Retool template is in
+    retool/classifier_input_message.md.
+    """
+    many = isinstance(result, list)
+    data = json.dumps(classifier_input(result), ensure_ascii=False, indent=2)
+    # the store's text is data: a closing tag inside it must not end the block early
+    data = data.replace("</produto", "<\\/produto")
+    subject, tag = ("os produtos", "produtos") if many else ("o produto", "produto")
+    return (
+        f"Classifique {subject} abaixo em `category` e `sub_category`, seguindo as listas e as regras das suas "
+        f"instruções.\n\n<{tag}>\n{data}\n</{tag}>\n\nResponda somente com o JSON no formato definido."
+    )
 
 
 if __name__ == "__main__":
