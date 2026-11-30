@@ -15,7 +15,15 @@ In Retool, after pasting this file, end the block with one of:
     return scrape_products(readSheet.data)            # every row, one after another
     return scrape_product(value)                      # inside a Loop block, one row per run
 
-To hand the result to the classifying agent, `classifier_message(result)` builds its input message
+For thousands of products, run it as two stages with the sheet in between, so nothing is ever
+scraped twice and a run that stops loses nothing (see "the sheet as the store" below):
+
+    stage 1, scrape     rows = pending_scrape(readSheet.data, 100)
+                        per row: return scrape_to_sheet(value)        -> write to the row by ean
+    stage 2, classify   rows = pending_classification(readSheet.data, 100)
+                        per row: return classify_message_from_sheet(value)   -> model -> write by ean
+
+To hand a result straight to the classifying agent, `classifier_message(result)` builds its input message
 (system prompt: retool/classifier_system_prompt.md):
 
     return classifier_message(scrape_product(value))
@@ -320,6 +328,108 @@ def scrape_products(rows, stores=None, delay=DELAY):
             time.sleep(delay)
         results.append(scrape_product(row, stores))
     return results
+
+
+# ---------- the sheet as the store between scraping and classifying ----------
+#
+# Scraping is slow and classifying is rate limited, so they run as two separate stages with the
+# sheet in between: stage 1 writes what it found into the columns below, once per product;
+# stage 2 reads those columns and only classifies. Either stage can stop and be run again: each
+# one only picks up the rows it has not finished.
+
+# Columns the scrape stage writes (add these headers to the sheet, next to ean and product desc).
+SHEET_COLUMNS = ["scrape_status", "store", "name", "brand", "pack_size", "category_path", "short_description",
+                 "description", "attributes", "image_url", "url", "scraped_at"]
+# Columns the classify stage writes.
+CLASS_COLUMNS = ["category", "sub_category", "confidence", "reason"]
+
+PATH_SEPARATOR = " > "
+SHEET_TEXT = 1500  # description length kept in the sheet (the classifier does not need more)
+
+
+def scrape_status(result):
+    """
+    "found", "not_found" (at least one store answered and none lists it) or "error" (no store
+    answered at all: blocked, timeouts). Rows marked "error" are scraped again on the next run;
+    "not_found" rows are not, and are classified from the sheet's own description.
+    """
+    if result.get("found"):
+        return "found"
+    answered = any(t.get("outcome") == "not listed" for t in result.get("tried") or [])
+    return "not_found" if answered else "error"
+
+
+def sheet_row(result, now=None):
+    """A scrape result as flat text cells, ready to write to the product's row in the sheet."""
+    text = lambda value, limit=None: "" if value in (None, "") else (str(value) if limit is None else plain_text(value, limit) or "")  # noqa: E731
+    attributes = "; ".join(f"{k}: {v}" for k, v in (result.get("attributes") or {}).items())
+    return {
+        "scrape_status": scrape_status(result),
+        "store": text(result.get("store")),
+        "name": text(result.get("name")),
+        "brand": text(result.get("brand")),
+        "pack_size": text(result.get("pack_size")),
+        "category_path": PATH_SEPARATOR.join(result.get("category_path") or []),
+        "short_description": text(result.get("short_description"), 400),
+        "description": text(result.get("description"), SHEET_TEXT),
+        "attributes": text(attributes, 600),
+        "image_url": text(result.get("image_url")),
+        "url": text(result.get("url")),
+        "scraped_at": now or time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _cell(row, name):
+    """A sheet cell by header name, whatever its capitals or spacing; '' when missing or empty."""
+    wanted = re.sub(r"[\s_]+", "", name).lower()
+    for key, value in (row or {}).items():
+        if re.sub(r"[\s_]+", "", str(key)).lower() == wanted:
+            return "" if value is None else str(value).strip()
+    return ""
+
+
+def from_sheet_row(row):
+    """The classifier's input rebuilt from a sheet row that the scrape stage already filled."""
+    ean, desc = read_row(row)
+    found = _cell(row, "scrape_status") == "found"
+    path = _cell(row, "category_path")
+    return {
+        "ean": ean,
+        "input_desc": desc,
+        "found": found,
+        "store": _cell(row, "store") or None,
+        "name": _cell(row, "name") or None,
+        "brand": _cell(row, "brand") or None,
+        "pack_size": _cell(row, "pack_size") or None,
+        "category_path": [part.strip() for part in path.split(PATH_SEPARATOR.strip()) if part.strip()],
+        "short_description": _cell(row, "short_description") or None,
+        "description": _cell(row, "description") or None,
+        "attributes": _cell(row, "attributes") or None,
+    }
+
+
+def pending_scrape(rows, limit=100):
+    """Rows the scrape stage still has to do: never scraped, or every store failed last time."""
+    todo = [r for r in rows or [] if read_row(r)[0] and _cell(r, "scrape_status") in ("", "error")]
+    return todo[:limit] if limit else todo
+
+
+def pending_classification(rows, limit=100):
+    """Rows the classify stage still has to do: scraped (found or not) and without a category yet."""
+    todo = [r for r in rows or []
+            if read_row(r)[0] and _cell(r, "scrape_status") in ("found", "not_found") and not _cell(r, "category")]
+    return todo[:limit] if limit else todo
+
+
+def scrape_to_sheet(row, stores=None):
+    """Stage 1 for one row: scrape it and return {"ean": ..., plus the SHEET_COLUMNS cells}."""
+    result = scrape_product(row, stores)
+    return {"ean": result["ean"]} | sheet_row(result)
+
+
+def classify_message_from_sheet(row):
+    """Stage 2 for one row: the classifier's input message, built only from what the sheet holds."""
+    return classifier_message(from_sheet_row(row))
 
 
 # ---------- input for the classifying agent ----------
