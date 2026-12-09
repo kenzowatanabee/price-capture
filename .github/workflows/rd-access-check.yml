@@ -1,0 +1,40 @@
+name: RD Access Check
+
+# Manual only. Diagnoses why Drogasil / Droga Raia answer 403: tries several browser fingerprints
+# from GitHub's servers and prints who is refusing and what gets through. Uploads nothing.
+on:
+  workflow_dispatch:
+
+jobs:
+  rd-access-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Access Check
+        run: |
+          set -o pipefail
+          python rd_access_check.py | tee rd_access_check.log
+
+      - name: Write Run Summary
+        if: always()
+        run: |
+          {
+            echo '## RD access check'
+            echo '```'
+            sed -n '/^== Verdict/,$p' rd_access_check.log 2>/dev/null || echo 'The check did not finish; see the job log.'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
